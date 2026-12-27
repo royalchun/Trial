@@ -1,0 +1,54 @@
+# Keeps the free Supabase project for The Pavilia Forest from being paused.
+# Supabase pauses free projects that get too few real database queries over 7 days.
+# Calling the API's front door is not enough, so each day this job logs in to the
+# database itself and runs a tiny query. It also writes the date to last-ping.txt so
+# GitHub sees the repository as active (GitHub stops scheduled jobs in repositories
+# with no activity for 60 days).
+#
+# One-time setup: add a repository secret named SUPABASE_DB_URL
+# (GitHub repo > Settings > Secrets and variables > Actions > New repository secret)
+# holding the "Session pooler" connection string from the Supabase dashboard
+# (project > Connect), with your database password filled in.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: "17 3 * * *"     # every day at 03:17 UTC (GitHub often starts it hours late)
+  workflow_dispatch: {}       # lets you press "Run workflow" by hand
+
+permissions:
+  contents: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run a small database query
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PGCONNECT_TIMEOUT: "20"
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::error::The SUPABASE_DB_URL secret is missing. See the setup note at the top of this file."
+            exit 1
+          fi
+          # try up to 3 times, 15 seconds apart; if all fail the project may be paused
+          for i in 1 2 3; do
+            if psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "select 'database answered at ' || now();"; then
+              exit 0
+            fi
+            echo "Try $i failed"; sleep 15
+          done
+          echo "::error::Could not reach the database. Check whether the Supabase project is paused."
+          exit 1
+      - name: Note the date
+        run: |
+          date -u +"%Y-%m-%d %H:%M UTC" > last-ping.txt
+          git config user.name "keepalive-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-ping.txt
+          git commit -m "Supabase keep-alive ping" || echo "nothing to commit"
+          # catch up with anything pushed meanwhile, then push; a failed push only warns
+          git pull --rebase origin main || true
+          git push || echo "::warning::Could not save last-ping.txt this time"
